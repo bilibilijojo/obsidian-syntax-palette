@@ -787,7 +787,6 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
         // or invalidated by an edit/parse step — so a scroll gesture only pays
         // for the lines that just entered or left the viewport.
         this.builtLines = new Map();
-        this.lineAttempts = new Map();
         this.view = view;
         this.touchScroll = usesSharedTouchScroll(view);
         this.nativeBlockScroll = this.touchScroll && Boolean(EditorView.blockWrappers && BlockWrapper?.create && BlockWrapper?.set);
@@ -814,7 +813,6 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
           // Line numbers shift with every edit, so per-line bookkeeping from
           // before the change cannot be trusted.
           this.builtLines.clear();
-          this.lineAttempts.clear();
         } else if (refresh) {
           this.fenceDecorations = this.buildFenceDecorations(update.state, this.allBlocks);
           this.blockWrappers = this.buildBlockWrappers(update.state, this.allBlocks);
@@ -824,14 +822,15 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
         // whole visible set has to be registered against the new ones.
         if (refresh || folded) {
           this.builtLines.clear();
-          this.lineAttempts.clear();
         }
-        // A pure scroll fires dozens of updates per gesture. Rebuilding every
-        // visible line on each one re-walked the DOM and re-registered
-        // hundreds of Highlight ranges — the "stutter while scrolling" in the
-        // field report. Only rebuild when a line actually needs work.
-        if (docChanged || refresh || folded || this.needsRangeRebuild(update.state)) this.schedule();
+        if (!plugin.editorUsesMarks && (docChanged || refresh || folded || update.viewportChanged || syntaxTree(update.state) !== this.lastTree)) this.schedule();
         this.fenceScroll.update(update, this.allBlocks);
+      }
+
+      docViewUpdate() {
+        // CodeMirror can replace token DOM after update(), even when the
+        // document, syntax tree and viewport are unchanged.
+        if (!plugin.editorUsesMarks && plugin.active && plugin.engineReady) this.schedule();
       }
 
       // Doc line numbers (0-based) of the code rows that intersect the
@@ -854,39 +853,14 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
         return [...new Set(rows)];
       }
 
-      // True when some visible code line has no live highlight ranges, or a
-      // registered range has been detached because CodeMirror unmounted its
-      // line. Coverage is the criterion, not "did the viewport change": a slow
-      // scroll inside one tall block must still colour every newly shown line.
-      needsRangeRebuild(state) {
-        if (plugin.editorUsesMarks || !plugin.active || !plugin.engineReady) return false;
-        if (syntaxTree(state) !== this.lastTree) return true;
-        const wanted = this.visibleCodeLines(state);
-        const entries = plugin.editorRanges.get(this.view) || [];
-        if (!wanted.length) return entries.length > 0;
-        const byLine = new Map();
-        for (const entry of entries) {
-          if (!entry) continue;
-          const list = byLine.get(entry.line);
-          if (list) list.push(entry); else byLine.set(entry.line, [entry]);
-        }
-        for (const lineNo of wanted) {
-          const expected = this.builtLines.get(lineNo);
-          if (expected === undefined) return true;
-          const list = byLine.get(lineNo) || [];
-          if (list.length !== expected) return true;
-          for (const entry of list) {
-            const range = entry.range;
-            if (!range || !range.startContainer.isConnected || !range.endContainer.isConnected) return true;
-          }
-        }
-        // Ranges of lines that scrolled away sit detached until they are
-        // pruned; without this check they would linger forever.
-        for (const entry of entries) {
-          const range = entry && entry.range;
-          if (!range || !range.startContainer.isConnected) return true;
-        }
-        return false;
+      rangeIsCurrent({ range, from, to }) {
+        // A live DOM Range can move to a still-connected ancestor when the
+        // original token nodes are replaced, silently losing its coverage.
+        if (range.collapsed || !range.startContainer.isConnected || !range.endContainer.isConnected) return false;
+        const start = this.view.domAtPos(from, 1);
+        const end = this.view.domAtPos(to, -1);
+        return start.node === range.startContainer && start.offset === range.startOffset
+          && end.node === range.endContainer && end.offset === range.endOffset;
       }
 
       // Parse the fence list once per document change and reuse it for both
@@ -1021,7 +995,6 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
           // Parsing progressed: the hmd-codeblock / hmd-comment filter may now
           // answer differently for a line, so no line stays "built".
           this.builtLines.clear();
-          this.lineAttempts.clear();
           this.lastTree = tree;
         }
 
@@ -1038,8 +1011,7 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
         for (const lineNo of wanted) {
           const list = byLine.get(lineNo) || [];
           const expected = this.builtLines.get(lineNo);
-          const alive = list.filter((entry) => entry.range && entry.range.startContainer.isConnected && entry.range.endContainer.isConnected);
-          if (expected !== undefined && alive.length === expected && alive.length === list.length) continue;
+          if (expected === list.length && list.every((entry) => this.rangeIsCurrent(entry))) continue;
           for (const entry of list) drop.push(entry);
           rebuild.push(lineNo);
         }
@@ -1067,7 +1039,7 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
         for (const item of p.add) {
           const added = plugin.addRange(item.range, item);
           if (added) {
-            entries.push({ ...added, line: item.line, key: item.key });
+            entries.push({ ...added, line: item.line, from: item.from, to: item.to });
             addedCount.set(item.line, (addedCount.get(item.line) || 0) + 1);
           }
         }
@@ -1075,29 +1047,19 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
         for (const lineNo of p.rebuild) {
           const count = addedCount.get(lineNo) || 0;
           const raw = p.raw.get(lineNo) || 0;
-          if (count > 0 || raw === 0) {
-            // Either the line now has its ranges, or the engine says the row
-            // carries no tokens — both mean "covered".
+          if (count === raw) {
             this.builtLines.set(lineNo, count);
-            this.lineAttempts.delete(lineNo);
           } else {
-            // Every segment failed the DOM mapping test. Leave the line
-            // unbuilt so the next update retries, but give up eventually so one
-            // pathological line cannot schedule measure passes forever.
-            const attempts = (this.lineAttempts.get(lineNo) || 0) + 1;
-            this.lineAttempts.set(lineNo, attempts);
-            if (attempts >= 5) {
-              this.builtLines.set(lineNo, 0);
-              this.lineAttempts.delete(lineNo);
-            }
+            // Retry incomplete mappings on the next editor update that
+            // schedules a measure, after CodeMirror has had a chance to redraw.
+            this.builtLines.delete(lineNo);
           }
         }
         plugin.rebuildStyle();
       }
 
-      // Highlight one code row. `raw` counts the segments the engine produced
-      // for the row so the caller can tell "this line needs no tokens" apart
-      // from "every DOM mapping failed".
+      // Highlight one code row. `raw` counts visible token fragments before
+      // DOM mapping so even a partial mapping failure can be retried.
       buildLine(state, lineNo) {
         const view = this.view;
         const items = [];
@@ -1115,18 +1077,18 @@ module.exports = class AtomOneFencedSyntax extends Plugin {
         const classes = syntaxTree(state).resolveInner(base, 1).type.prop(tokenClassNodeProp) || '';
         if (!classes.split(' ').includes('hmd-codeblock') || /hmd-comment/.test(classes)) return { items, raw };
         for (const segment of segments) {
-          raw++;
           const from = base + segment.from;
           const to = base + segment.to;
           if (to <= from || to > line.to) continue;
           for (const visible of visibleSegments(from, to, view.visibleRanges)) {
+            raw++;
             const start = view.domAtPos(visible.from, 1);
             const end = view.domAtPos(visible.to, -1);
             const range = document.createRange();
             range.setStart(start.node, start.offset);
             range.setEnd(end.node, end.offset);
             if (range.toString() !== state.sliceDoc(visible.from, visible.to)) continue;
-            items.push({ ...segment, range, line: lineNo, key: `${visible.from}:${visible.to}` });
+            items.push({ ...segment, range, line: lineNo, from: visible.from, to: visible.to });
           }
         }
         return { items, raw };
